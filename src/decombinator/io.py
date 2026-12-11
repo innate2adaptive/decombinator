@@ -1,9 +1,13 @@
 import argparse
 import gzip
 from importlib import metadata
+import json
 import os
 import pandas as pd
 import typing
+from typing import Optional
+
+from .translate import SPIKE, SAMPLE_TYPES
 
 
 def handle_clash(
@@ -381,11 +385,58 @@ def add_translate_arguments(parser: argparse.ArgumentParser):
         help_text="Option to run CD3translator without barcoding, i.e. so as to run on data produced by any protocol.",
         action="store_true",
     )
+    parser.add_argument(
+        "-spk",
+        "--spikein",
+        type=str,
+        default=None,
+        help="Path to a JSON file defining the spike-in TCR per chain, e.g."
+        ' {"alpha": {"v": ..., "j": ..., "junction": ...}, "beta": {...}}.'
+        " Uses the built-in spike-in by default. Pass 'none' to disable"
+        " spike-in removal.",
+    )
+    parser.add_argument(
+        "-st",
+        "--sampletype",
+        type=str,
+        default=None,
+        choices=SAMPLE_TYPES,
+        help="Sample type (Blood or Tissue), used to check the spike-in UMI"
+        " count against a reference 95%% prediction interval. Skipped if not"
+        " given.",
+    )
+
+
+def load_spikein(
+    value: Optional[str],
+) -> Optional[dict[str, dict[str, str]]]:
+    """
+    Resolve the --spikein CLI value to a spike-in definition.
+    None -> built-in default, "none" -> disabled, otherwise path to JSON.
+    """
+    if value is None:
+        return SPIKE
+    if value.lower() == "none":
+        return None
+    with open(value) as f:
+        spike = json.load(f)
+    if not isinstance(spike, dict):
+        raise ValueError("Spike-in JSON must be an object keyed by chain.")
+    for chain, definition in spike.items():
+        missing = {"v", "j", "junction"} - set(definition)
+        if missing:
+            raise ValueError(
+                f"Spike-in definition for {chain} is missing keys: {missing}"
+            )
+    return spike
 
 
 def cli_args():
     parser = create_parser()
-    return vars(parser.parse_args())
+    args = vars(parser.parse_args())
+    if "spikein" in args:
+        args["spikein"] = load_spikein(args["spikein"])
+    return args
 
 
 def create_args_dict(
@@ -422,6 +473,8 @@ def create_args_dict(
     dontsave: bool = False,
     command: str = None,
     sampling_analysis: bool = False,
+    spikein: Optional[dict[str, dict[str, str]]] = SPIKE,
+    sampletype: Optional[str] = None,
 ) -> dict:
     """
     Creates a function argument dictionary to be used in Decombinator,
@@ -461,7 +514,9 @@ def create_args_dict(
         "outpath": outpath,
         "dontsave": dontsave,
         "command": command,
-        "sampling_analysis": sampling_analysis
+        "sampling_analysis": sampling_analysis,
+        "spikein": spikein,
+        "sampletype": sampletype,
     }
 
 
