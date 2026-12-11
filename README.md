@@ -110,6 +110,8 @@ decombinator pipeline -in XXXX.fq -c b -br R2 -bl 42 -ol M13
 | `-wc`, `--writeclusters`             | Write cluster data to separate cluster files                                                                                                                   |
 | `-uh`, `--UMIhistogram`              | Creates histogram of average UMI cluster sizes                                                                                                                 |
 | `-npf`, `--nonproductivefilter`      | Filter out non-productive reads from the output                                                                                                                |
+| `-spk SPIKEIN`, `--spikein SPIKEIN`  | Path to a JSON file defining the spike-in TCR per chain. Uses the built-in spike-in by default; pass `none` to disable spike-in removal.                         |
+| `-st {Blood,Tissue}`, `--sampletype {Blood,Tissue}` | Sample type, used to check the spike-in UMI count against a reference 95% prediction interval. Skipped if not given.                            |
 
 </details>
 
@@ -293,6 +295,8 @@ decombinator translate -in XXXX.freq -c b -ol M13
 | `-npf`, `--nonproductivefilter`                   | Filter out non-productive reads from the output                                                                            |
 | `-tfdir TAGFASTADIR`, `--tagfastadir TAGFASTADIR` | Path to folder containing TCR FASTA and Decombinator tag files, for offline analysis. Default = 'Decombinator-Tags-FASTAs' |
 | `-nbc`, `--nobarcoding`                           | Option to run CD3translator without barcoding, i.e. so as to run on data produced by any protocol.                         |
+| `-spk SPIKEIN`, `--spikein SPIKEIN`               | Path to a JSON file defining the spike-in TCR per chain. Uses the built-in spike-in by default; pass `none` to disable.    |
+| `-st {Blood,Tissue}`, `--sampletype {Blood,Tissue}` | Sample type, used to check the spike-in UMI count against a reference 95% prediction interval. Skipped if not given.     |
 
 </details>
 
@@ -333,8 +337,31 @@ This step outputs `.tsv` files in the form of:
 |       d_cigar        | Format required field - left blank                                                                                                                                                                 |
 |       j_cigar        | Format required field - left blank                                                                                                                                                                 |
 | av_UMI_cluster_size  | The average UMI count for this particular sequence                                                                                                                                                 |
+| estimated_cell_count | `duplicate_count` divided by the transcripts sampled per cell (spike-in UMIs / 256). Blank if no spike-in was detected; absent if spike-in handling is disabled                                 |
 
 You can also use the 'nonproductivefilter' flag (`-npf`) to suppress the output of non-productive rearrangements.
+
+#### Spike-in
+
+By default, a known TCR is assumed to be spiked into each sample before library prep (0.6 ng, ≈256 cells). The built-in definition is:
+
+| Chain | V        | J       | Junction (nt)                                         |
+| ----- | -------- | ------- | ----------------------------------------------------- |
+| alpha | TRAV8-2  | TRAJ3   | TGTGCTGTGAGTGATCTCGAACCGAACAGCAGTGCTTCCAAGATAATCTTT |
+| beta  | TRBV12-4 | TRBJ1-2 | TGTGCCAGCAGTTTCTCGACCTGTTCGGCTAACTATGGCTACACCTTC    |
+
+The exact spike-in clone, and any clone whose nt junction is within a Levenshtein distance of 2 of the spike-in junction (regardless of V/J), is treated as spike-in and removed from the output. The UMI count (`duplicate_count`) and number of unique Decombinator IDs removed are written to the translation summary log. These UMIs are used to calculate `estimated_cell_count`.
+
+If `--sampletype` is given, the spike-in UMI count is checked against a 95% prediction interval (log-normal) and a warning is printed and logged if it falls outside:
+
+| Chain | Sample type | Lower | Upper  |
+| ----- | ----------- | ----- | ------ |
+| alpha | Blood       | 62.1  | 204.7  |
+| alpha | Tissue      | 153.5 | 351.7  |
+| beta  | Blood       | 827.5 | 1738.1 |
+| beta  | Tissue      | 2034.6 | 3175.7 |
+
+A custom spike-in can be supplied as a JSON file with the same structure (`{"alpha": {"v": ..., "j": ..., "junction": ...}, "beta": {...}}`) via `--spikein`, or disabled with `--spikein none`. When running from Python, pass `spikein=<dict>` or `spikein=None` and `sampletype=` to `io.create_args_dict`.
 
 As the hypervariable region and the primary site of antigenic contact, the CDR3 is almost certainly going to be the region of most interest for many analyses. By convention, the [CDR3 junction is defined as](<http://dx.doi.org/10.1016/S0145-305X(02)00039-3>) running from the position of the second conserved cysteine encoded in the 3' of the V gene to the phenylalanine in the conserved 'FGXG' motif in the J gene. However, some genes use non-canonical residues/motifs, and the position of these motifs varies.
 
