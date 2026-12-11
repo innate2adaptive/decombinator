@@ -28,7 +28,10 @@ import urllib
 import warnings
 import gzip
 import pandas as pd
+import numpy as np
+import polyleven
 from importlib import metadata
+from typing import Optional
 
 
 # Supress Biopython translation warning when translating sequences where length % 3 != 0
@@ -38,6 +41,104 @@ from Bio.Seq import Seq
 from Bio import SeqIO
 
 # TODO Potentially add a flag to combine convergent recombinations into a single row?
+
+# Spike-in TCR added to samples before library prep (0.6 ng of RNA)
+SPIKE = {
+    "alpha": {
+        "v": "TRAV8-2",
+        "j": "TRAJ3",
+        "junction": "TGTGCTGTGAGTGATCTCGAACCGAACAGCAGTGCTTCCAAGATAATCTTT",
+    },
+    "beta": {
+        "v": "TRBV12-4",
+        "j": "TRBJ1-2",
+        "junction": "TGTGCCAGCAGTTTCTCGACCTGTTCGGCTAACTATGGCTACACCTTC",
+    },
+}
+
+# Approximate number of cells the 0.6 ng spike-in input corresponds to
+SPIKE_CELLS = 256
+
+# Clones with a junction within this many nt edits of the spike-in junction
+# are treated as PCR/sequencing error copies of the spike-in
+SPIKE_MAX_DIST = 2
+
+SAMPLE_TYPES = ["Blood", "Tissue"]
+
+# 95% prediction intervals of spike-in UMI counts, assuming a log-normal
+# distribution. Blood + 0.6 ng: n=4 samples (geomean alpha 112.8, beta 1199.2)
+# Tissue (0.6 ng): n=5 samples (geomean alpha 232.4, beta 2541.9)
+SPIKE_PREDICTION_INTERVALS = {
+    ("alpha", "Blood"): (62.1, 204.7),
+    ("alpha", "Tissue"): (153.5, 351.7),
+    ("beta", "Blood"): (827.5, 1738.1),
+    ("beta", "Tissue"): (2034.6, 3175.7),
+}
+
+
+def remove_spikein(
+    df: pd.DataFrame, spike: dict[str, str], max_dist: int = SPIKE_MAX_DIST
+) -> tuple[pd.DataFrame, dict]:
+    """
+    Remove the spike-in clone, and any clone whose nt junction is within
+    max_dist edits of the spike-in junction (V and J need not match).
+    :param df: translated output dataframe
+    :param spike: dict with keys "v", "j" and "junction"
+    :return: filtered dataframe and dict of spike-in statistics
+    """
+    exact = (
+        (df["v_call"] == spike["v"])
+        & (df["j_call"] == spike["j"])
+        & (df["junction"] == spike["junction"])
+    )
+    near = df["junction"].map(
+        lambda x: bool(x)
+        and polyleven.levenshtein(x, spike["junction"], max_dist) <= max_dist
+    )
+    spike_mask = exact | near.astype(bool)
+
+    stats = {
+        "exact_umis": int(df.loc[exact, "duplicate_count"].sum()),
+        "exact_dcrs": int(df.loc[exact, "decombinator_id"].nunique()),
+        "total_umis": int(df.loc[spike_mask, "duplicate_count"].sum()),
+        "total_dcrs": int(df.loc[spike_mask, "decombinator_id"].nunique()),
+    }
+    return df.loc[~spike_mask].reset_index(drop=True), stats
+
+
+def check_prediction_interval(
+    umis: int, chain_name: str, sample_type: str
+) -> tuple[bool, float, float]:
+    """
+    Check spike-in UMI count lies within the 95% prediction interval for the
+    given chain and sample type.
+    :return: (within interval, lower bound, upper bound)
+    """
+    lower, upper = SPIKE_PREDICTION_INTERVALS[(chain_name, sample_type)]
+    return lower <= umis <= upper, lower, upper
+
+
+def add_estimated_cell_count(
+    df: pd.DataFrame, spike_umis: int, spike_cells: int = SPIKE_CELLS
+) -> pd.DataFrame:
+    """
+    Add an estimated_cell_count column: each clone's UMI count divided by the
+    transcripts sampled per cell (spike-in UMIs / spike-in cells).
+    Column is NaN if no spike-in UMIs were found.
+    """
+    if spike_umis > 0:
+        transcripts_per_cell = spike_umis / spike_cells
+        df["estimated_cell_count"] = (
+            df["duplicate_count"].astype(float) / transcripts_per_cell
+        )
+    else:
+        df["estimated_cell_count"] = np.nan
+    return df
+
+
+def warn(message: str, warning_log: list):
+    print(f"WARNING: {message}", file=sys.stderr)
+    warning_log.append(message)
 
 
 def findfile(filename):
@@ -532,6 +633,62 @@ def cdr3translator(inputargs: dict, data=None) -> list:
 
     print("CDR3 data written to dataframe")
 
+    # Spike-in handling
+    warning_log = []
+    spike_stats = None
+    spike_cfg = inputargs.get("spikein")
+    sample_type = inputargs.get("sampletype")
+    chain_name = chainnams[chain]
+    if sample_type is not None and sample_type not in SAMPLE_TYPES:
+        print(
+            f"Sample type '{sample_type}' not recognised. Please choose from"
+            f" {SAMPLE_TYPES}."
+        )
+        sys.exit()
+
+    if spike_cfg is not None:
+        if chain_name not in spike_cfg:
+            print(
+                f"No spike-in defined for {chain_name} chain, skipping"
+                " spike-in removal."
+            )
+        else:
+            spike = spike_cfg[chain_name]
+            out_df, spike_stats = remove_spikein(out_df, spike)
+            spike_stats["spike"] = spike
+            print(
+                f"Removed spike-in: {spike_stats['total_umis']} UMIs from"
+                f" {spike_stats['total_dcrs']} unique DCRs"
+                f" ({spike_stats['exact_umis']} UMIs exact match)"
+            )
+
+            if spike_stats["total_umis"] == 0:
+                warn(
+                    "No spike-in detected; estimated_cell_count cannot be"
+                    " calculated.",
+                    warning_log,
+                )
+            out_df = add_estimated_cell_count(
+                out_df, spike_stats["total_umis"]
+            )
+            spike_stats["transcripts_per_cell"] = (
+                spike_stats["total_umis"] / SPIKE_CELLS
+            )
+
+            if sample_type is not None:
+                within, lower, upper = check_prediction_interval(
+                    spike_stats["total_umis"], chain_name, sample_type
+                )
+                spike_stats["pi"] = (within, lower, upper)
+                if not within:
+                    warn(
+                        f"Spike-in UMI count ({spike_stats['total_umis']}) is"
+                        f" outside the 95% prediction interval"
+                        f" ({lower}-{upper}) for {chain_name} chain"
+                        f" {sample_type} samples.",
+                        warning_log,
+                    )
+
     # Write data to summary file
     if not inputargs["suppresssummary"]:
 
@@ -592,6 +749,7 @@ def cdr3translator(inputargs: dict, data=None) -> list:
         )
         for s in ["species", "chain", "tags", "dontgzip"]:
             summstr = summstr + s + "," + str(inputargs[s]) + "\n"
+        summstr = summstr + "sampletype," + str(sample_type) + "\n"
 
         summstr = (
             summstr
@@ -612,6 +770,35 @@ def cdr3translator(inputargs: dict, data=None) -> list:
                         summstr = (
                             summstr + "\n" + target + "," + str(counts[target])
                         )
+
+        if spike_stats is not None:
+            spike = spike_stats["spike"]
+            summstr = (
+                summstr
+                + "\n\nSpikeIn,"
+                + f"\nSpikeInV,{spike['v']}"
+                + f"\nSpikeInJ,{spike['j']}"
+                + f"\nSpikeInJunction,{spike['junction']}"
+                + f"\nSpikeInExactUMIs,{spike_stats['exact_umis']}"
+                + f"\nSpikeInExactDCRs,{spike_stats['exact_dcrs']}"
+                + f"\nSpikeInMaxEditDistance,{SPIKE_MAX_DIST}"
+                + f"\nSpikeInTotalUMIs,{spike_stats['total_umis']}"
+                + f"\nSpikeInTotalDCRs,{spike_stats['total_dcrs']}"
+                + f"\nSpikeInCells,{SPIKE_CELLS}"
+                + "\nSpikeInTranscriptsPerCell,"
+                + f"{spike_stats['transcripts_per_cell']}"
+            )
+            if "pi" in spike_stats:
+                within, lower, upper = spike_stats["pi"]
+                summstr = (
+                    summstr
+                    + f"\nSpikeInPI95Lower,{lower}"
+                    + f"\nSpikeInPI95Upper,{upper}"
+                    + f"\nSpikeInWithinPI95,{within}"
+                )
+
+        for w in warning_log:
+            summstr = summstr + "\nWarning," + w.replace(",", ";")
 
         print(summstr, file=summaryfile)
         summaryfile.close()
